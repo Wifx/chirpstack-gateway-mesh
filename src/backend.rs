@@ -1,5 +1,6 @@
 use std::sync::OnceLock;
 use std::thread;
+use std::time::Duration;
 
 use anyhow::Result;
 use chirpstack_api::prost::Message;
@@ -18,6 +19,62 @@ static MESH_CONCENTRATORD_CMD_CHAN: OnceLock<CommandChannel> = OnceLock::new();
 
 type Command = (gw::Command, oneshot::Sender<Result<Vec<u8>>>);
 type CommandChannel = mpsc::UnboundedSender<Command>;
+
+async fn get_gateway_id_from_backend(cmd_tx: &CommandChannel) -> [u8; 8] {
+    loop {
+        trace!("Reading Gateway ID");
+        let (gateway_id_tx, gateway_id_rx) = oneshot::channel::<Result<Vec<u8>>>();
+        if let Err(e) = cmd_tx.send((
+            gw::Command {
+                command: Some(gw::command::Command::GetGatewayId(
+                    gw::GetGatewayIdRequest {},
+                )),
+            },
+            gateway_id_tx,
+        )) {
+            error!("Send GetGatewayId command error: {}, retrying in 1s", e);
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            continue;
+        }
+
+        let resp = match gateway_id_rx.await {
+            Ok(Ok(v)) => v,
+            Ok(Err(e)) => {
+                error!("Get Gateway ID error: {}, retrying in 1s", e);
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                continue;
+            }
+            Err(e) => {
+                error!("Gateway ID oneshot error: {}, retrying in 1s", e);
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                continue;
+            }
+        };
+
+        let resp = match gw::GetGatewayIdResponse::decode(resp.as_slice()) {
+            Ok(v) => v,
+            Err(e) => {
+                error!("Decode GetGatewayIdResponse error: {}, retrying in 1s", e);
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                continue;
+            }
+        };
+
+        match hex::decode(&resp.gateway_id) {
+            Ok(v) => {
+                let mut gateway_id: [u8; 8] = [0; 8];
+                gateway_id.copy_from_slice(&v);
+                info!("Retrieved Gateway ID: {}", resp.gateway_id);
+                return gateway_id;
+            }
+            Err(e) => {
+                error!("Decode Gateway ID hex error: {}, retrying in 1s", e);
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                continue;
+            }
+        }
+    }
+}
 
 pub async fn setup(conf: &Configuration) -> Result<()> {
     setup_concentratord(conf).await?;
@@ -42,12 +99,21 @@ async fn setup_concentratord(conf: &Configuration) -> Result<()> {
 
         move || {
             let zmq_ctx = zmq::Context::new();
-            let mut sock = zmq_ctx.socket(zmq::REQ).unwrap();
-            sock.connect(&command_url).unwrap();
+            'outer: loop {
+                let mut sock = zmq_ctx.socket(zmq::REQ).unwrap();
+                sock.connect(&command_url).unwrap();
 
-            while let Some(cmd) = cmd_rx.blocking_recv() {
-                let resp = send_zmq_command(&mut sock, &cmd.0);
-                cmd.1.send(resp).unwrap();
+                while let Some(cmd) = cmd_rx.blocking_recv() {
+                    let resp = send_zmq_command(&mut sock, &cmd.0);
+                    let is_err = resp.is_err();
+                    if cmd.1.send(resp).is_err() {
+                        error!("Send response to oneshot channel error");
+                    }
+                    if is_err {
+                        continue 'outer;
+                    }
+                }
+                break 'outer;
             }
 
             error!("Concentratord command loop has been interrupted");
@@ -55,23 +121,7 @@ async fn setup_concentratord(conf: &Configuration) -> Result<()> {
     });
 
     // Read Gateway ID.
-
-    trace!("Reading Gateway ID");
-    let mut gateway_id: [u8; 8] = [0; 8];
-    let (gateway_id_tx, gateway_id_rx) = oneshot::channel::<Result<Vec<u8>>>();
-    cmd_tx.send((
-        gw::Command {
-            command: Some(gw::command::Command::GetGatewayId(
-                gw::GetGatewayIdRequest {},
-            )),
-        },
-        gateway_id_tx,
-    ))?;
-    let resp = gateway_id_rx.await??;
-
-    let resp = gw::GetGatewayIdResponse::decode(resp.as_slice())?;
-    gateway_id.copy_from_slice(&hex::decode(&resp.gateway_id)?);
-    info!("Retrieved Gateway ID: {}", resp.gateway_id);
+    let gateway_id = get_gateway_id_from_backend(&cmd_tx).await;
     GATEWAY_ID
         .set(Mutex::new(gateway_id))
         .map_err(|e| anyhow!("OnceLock error: {:?}", e))?;
@@ -145,37 +195,33 @@ async fn setup_mesh_concentratord(conf: &Configuration) -> Result<()> {
 
         move || {
             let zmq_ctx = zmq::Context::new();
-            let mut sock = zmq_ctx.socket(zmq::REQ).unwrap();
-            sock.connect(&command_url).unwrap();
+            'outer: loop {
+                let mut sock = zmq_ctx.socket(zmq::REQ).unwrap();
+                sock.connect(&command_url).unwrap();
 
-            while let Some(cmd) = cmd_rx.blocking_recv() {
-                let resp = send_zmq_command(&mut sock, &cmd.0);
-                cmd.1.send(resp).unwrap();
+                while let Some(cmd) = cmd_rx.blocking_recv() {
+                    let resp = send_zmq_command(&mut sock, &cmd.0);
+                    let is_err = resp.is_err();
+                    if cmd.1.send(resp).is_err() {
+                        error!("Send response to oneshot channel error");
+                    }
+                    if is_err {
+                        continue 'outer;
+                    }
+                }
+                break 'outer;
             }
 
             error!("Mesh Concentratord command loop has been interrupted");
         }
     });
 
-    // Read Relay ID.
-    trace!("Reading Gateway ID");
-
-    let (gateway_id_tx, gateway_id_rx) = oneshot::channel::<Result<Vec<u8>>>();
-    cmd_tx.send((
-        gw::Command {
-            command: Some(gw::command::Command::GetGatewayId(
-                gw::GetGatewayIdRequest {},
-            )),
-        },
-        gateway_id_tx,
-    ))?;
-    let resp = gateway_id_rx.await??;
-    let resp = gw::GetGatewayIdResponse::decode(resp.as_slice())?;
-    info!("Retrieved Gateway ID: {}", resp.gateway_id);
+    // Read Gateway ID.
+    let gateway_id = get_gateway_id_from_backend(&cmd_tx).await;
 
     let mut relay_id: [u8; 4] = [0; 4];
     if conf.mesh.relay_id.is_empty() {
-        relay_id.copy_from_slice(&hex::decode(&resp.gateway_id)?[4..]);
+        relay_id.copy_from_slice(&gateway_id[4..]);
     } else {
         info!("Using relay_id from configuration file");
         let b = hex::decode(&conf.mesh.relay_id)?;
